@@ -1,7 +1,11 @@
 package cronjob
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/robfig/cron/v3"
@@ -17,6 +21,41 @@ import (
 	"github.com/raids-lab/crater/pkg/patrol"
 )
 
+const (
+	reconcileCronInterval = 10 * time.Second
+	stopCronTimeout       = 10 * time.Second
+)
+
+type scheduleConfig struct {
+	jobType model.CronJobType
+	spec    string
+	config  string
+}
+
+func normalizeConfigJSON(raw datatypes.JSON) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var value any
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return string(trimmed)
+	}
+	normalized, err := json.Marshal(value)
+	if err != nil {
+		return string(trimmed)
+	}
+	return string(normalized)
+}
+
+func configForJob(job *model.CronJobConfig) scheduleConfig {
+	return scheduleConfig{
+		jobType: job.Type,
+		spec:    job.Spec,
+		config:  normalizeConfigJSON(job.Config),
+	}
+}
+
 // buildEntry validates the spec and builds the callback without touching the scheduler
 func (cm *CronJobManager) buildEntry(
 	jobName string,
@@ -28,7 +67,7 @@ func (cm *CronJobManager) buildEntry(
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid cron spec %q for job %s: %w", jobSpec, jobName, err)
 	}
-	f, err := cm.newCronJobFunc(jobName, jobType, jobConfig)
+	f, err := cm.newCronJobFunc(jobName, jobType, jobConfig, jobSpec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -50,7 +89,12 @@ func (cm *CronJobManager) removeEntry(jobName string) {
 }
 
 // newCronJobFunc creates the appropriate cron job function based on job name
-func (cm *CronJobManager) newCronJobFunc(jobName string, jobType model.CronJobType, jobConfig datatypes.JSON) (cron.FuncJob, error) {
+func (cm *CronJobManager) newCronJobFunc(
+	jobName string,
+	jobType model.CronJobType,
+	jobConfig datatypes.JSON,
+	specs ...string,
+) (cron.FuncJob, error) {
 	switch jobType {
 	case model.CronJobTypeCleanerFunc:
 		_, err := cleaner.GetCleanerFunc(jobName, cm.cleanerClients, jobConfig, false)
@@ -67,7 +111,18 @@ func (cm *CronJobManager) newCronJobFunc(jobName string, jobType model.CronJobTy
 			klog.Error(err)
 			return nil, err
 		}
-		return WrapFunc(jobName, f), nil
+		if len(specs) > 0 {
+			return cm.wrapScheduledPatrol(
+				jobName,
+				f,
+				scheduleConfig{
+					jobType: jobType,
+					spec:    specs[0],
+					config:  normalizeConfigJSON(jobConfig),
+				},
+			), nil
+		}
+		return cm.wrapScheduledPatrol(jobName, f), nil
 	default:
 		return nil, fmt.Errorf("unsupported cron job type: %s", jobType)
 	}
@@ -89,6 +144,7 @@ func (cm *CronJobManager) UpdateJobConfig(
 		schedule cron.Schedule
 		f        cron.FuncJob
 		suspend  bool
+		applied  scheduleConfig
 	)
 
 	err := query.GetDB().Transaction(func(tx *gorm.DB) error {
@@ -98,6 +154,7 @@ func (cm *CronJobManager) UpdateJobConfig(
 		}
 
 		update := cm.prepareUpdateConfig(cur, jobType, spec, status, config)
+		applied = configForJob(update)
 		suspend = update.IsSuspended()
 		if !suspend {
 			if schedule, f, err = cm.buildEntry(name, update.Spec, update.Type, update.Config); err != nil {
@@ -121,8 +178,10 @@ func (cm *CronJobManager) UpdateJobConfig(
 	// The scheduler is only touched after the commit, and neither call can fail, so it cannot diverge from the database
 	if suspend {
 		cm.removeEntry(name)
+		delete(cm.configs, name)
 	} else {
 		cm.replaceEntry(name, schedule, f)
+		cm.configs[name] = applied
 	}
 	return nil
 }
@@ -185,48 +244,69 @@ func (cm *CronJobManager) saveJobConfig(tx *gorm.DB, cur, update *model.CronJobC
 	return nil
 }
 
-// SyncCronJob synchronizes cron jobs from database and starts the scheduler
+// SyncCronJob loads the initial schedules before starting the elected scheduler.
 func (cm *CronJobManager) SyncCronJob() {
-	db := query.GetDB()
 	cm.cronMutex.Lock()
 	defer cm.cronMutex.Unlock()
 	cm.scheduling = true
-	// Started last so that nothing fires before the statuses below are reset
-	defer cm.cron.Start()
+	cm.reconcileCronJobsLocked(context.Background())
+	cm.cron.Start()
+}
 
-	var configs []*model.CronJobConfig
-	if err := db.Where(query.CronJobConfig.Status.Neq(string(model.CronJobConfigStatusSuspended))).Find(&configs).Error; err != nil {
-		klog.Errorf("CronJobManager.SyncCronJob: failed to load cron job configs: %v", err)
+// reconcileCronJobs applies database changes on the leader without disturbing unchanged entries.
+func (cm *CronJobManager) reconcileCronJobs(ctx context.Context) {
+	cm.cronMutex.Lock()
+	defer cm.cronMutex.Unlock()
+	if cm.scheduling {
+		cm.reconcileCronJobsLocked(ctx)
+	}
+}
+
+func (cm *CronJobManager) reconcileCronJobsLocked(ctx context.Context) {
+	var jobs []*model.CronJobConfig
+	if err := query.GetDB().WithContext(ctx).Find(&jobs).Error; err != nil {
+		klog.Errorf("CronJobManager: failed to load cron job configs: %v", err)
 		return
 	}
-	klog.Infof("CronJobManager.SyncCronJob: loaded %d non-suspended cron jobs from database", len(configs))
-
-	scheduled := make([]string, 0, len(configs))
-	for _, conf := range configs {
-		schedule, f, err := cm.buildEntry(conf.Name, conf.Spec, conf.Type, conf.Config)
-		if err != nil {
-			klog.Errorf("CronJobManager.SyncCronJob: failed to add cron job %s with spec %s: %v", conf.Name, conf.Spec, err)
+	seen := make(map[string]bool, len(jobs))
+	for _, job := range jobs {
+		seen[job.Name] = true
+		if job.IsSuspended() {
+			cm.removeEntry(job.Name)
+			delete(cm.configs, job.Name)
 			continue
 		}
-		cm.replaceEntry(conf.Name, schedule, f)
-		scheduled = append(scheduled, conf.Name)
+		candidate := configForJob(job)
+		if current, ok := cm.configs[job.Name]; ok && current == candidate {
+			continue
+		}
+		schedule, f, err := cm.buildEntry(job.Name, job.Spec, job.Type, job.Config)
+		if err != nil {
+			klog.Errorf("CronJobManager: invalid job %s: %v", job.Name, err)
+			cm.removeEntry(job.Name)
+			delete(cm.configs, job.Name)
+			continue
+		}
+		cm.replaceEntry(job.Name, schedule, f)
+		cm.configs[job.Name] = candidate
 	}
-
-	if len(scheduled) > 0 {
-		if err := db.Model(&model.CronJobConfig{}).
-			Where(query.CronJobConfig.Name.In(scheduled...)).
-			Where(query.CronJobConfig.Status.Neq(string(model.CronJobConfigStatusSuspended))).
-			Update(query.CronJobConfig.Status.ColumnName().String(), model.CronJobConfigStatusIdle).Error; err != nil {
-			klog.Errorf("CronJobManager.SyncCronJob: failed to reset job status: %v", err)
+	for name := range cm.entries {
+		if !seen[name] {
+			cm.removeEntry(name)
+			delete(cm.configs, name)
 		}
 	}
-	klog.Infof("CronJobManager.SyncCronJob: scheduled %d cron jobs", len(scheduled))
 }
 
 // StopCron stops the cron scheduler
 func (cm *CronJobManager) StopCron() {
 	cm.cronMutex.Lock()
-	defer cm.cronMutex.Unlock()
 	cm.scheduling = false
-	cm.cron.Stop()
+	stopped := cm.cron.Stop()
+	cm.cronMutex.Unlock()
+	select {
+	case <-stopped.Done():
+	case <-time.After(stopCronTimeout):
+		klog.Warning("CronJobManager: timed out waiting for running jobs to stop")
+	}
 }

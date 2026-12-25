@@ -38,20 +38,43 @@ func withCleanupLock(ctx context.Context, db *gorm.DB, id uint, run func() error
 }
 
 func loadCleanupExecutionState(ctx context.Context, db *gorm.DB, configs []*model.CronJobConfig) error {
-	byKey := make(map[uint]*model.CronJobConfig)
-	keys := make([]uint, 0, len(configs))
+	cleanupByKey := make(map[uint]*model.CronJobConfig)
+	cleanupKeys := make([]uint, 0, len(configs))
+	patrolByKey := make(map[uint]*model.CronJobConfig)
+	patrolKeys := make([]uint, 0, len(configs))
 	for _, conf := range configs {
-		if conf.Type == model.CronJobTypeCleanerFunc {
-			byKey[conf.ID] = conf
-			keys = append(keys, conf.ID)
+		switch conf.Type {
+		case model.CronJobTypeCleanerFunc:
+			cleanupByKey[conf.ID] = conf
+			cleanupKeys = append(cleanupKeys, conf.ID)
 			// A previous server version stored the transient execution status in this field.
 			if conf.Status == model.CronJobConfigStatusRunning {
 				conf.Status = model.CronJobConfigStatusIdle
 			}
-		} else {
+		case model.CronJobTypePatrolFunc:
+			patrolByKey[conf.ID] = conf
+			patrolKeys = append(patrolKeys, conf.ID)
+		default:
 			conf.Executing = conf.IsRunning()
 		}
 	}
+	if err := applyAdvisoryLockState(ctx, db, cleanupLockNamespace, cleanupByKey, cleanupKeys, false); err != nil {
+		return fmt.Errorf("load cleanup execution state: %w", err)
+	}
+	if err := applyAdvisoryLockState(ctx, db, patrolLockNamespace, patrolByKey, patrolKeys, true); err != nil {
+		return fmt.Errorf("load patrol execution state: %w", err)
+	}
+	return nil
+}
+
+func applyAdvisoryLockState(
+	ctx context.Context,
+	db *gorm.DB,
+	namespace string,
+	byKey map[uint]*model.CronJobConfig,
+	keys []uint,
+	normalizeStaleRunning bool,
+) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -62,11 +85,18 @@ func loadCleanupExecutionState(ctx context.Context, db *gorm.DB, configs []*mode
 		AND classid::bigint = (hashtext(current_schema()::text || ?)::bigint & 4294967295)
 		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
 		AND objid::bigint IN ?
-	`, cleanupLockNamespace, keys).Scan(&active).Error; err != nil {
-		return fmt.Errorf("load cleanup execution state: %w", err)
+	`, namespace, keys).Scan(&active).Error; err != nil {
+		return err
 	}
 	for _, key := range active {
 		byKey[key].Executing = true
+	}
+	if normalizeStaleRunning {
+		for _, conf := range byKey {
+			if !conf.Executing && conf.Status == model.CronJobConfigStatusRunning {
+				conf.Status = model.CronJobConfigStatusIdle
+			}
+		}
 	}
 	return nil
 }

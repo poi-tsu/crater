@@ -24,7 +24,9 @@ type CronJobManager struct {
 	cron           *cron.Cron
 	cronMutex      sync.RWMutex
 	// robfig entry ids are process-local, so they are tracked here by job name and never taken from the database
-	entries map[string]cron.EntryID
+	entries    map[string]cron.EntryID
+	configs    map[string]scheduleConfig
+	runContext context.Context
 	// scheduling is true only on the replica that won leader election and runs the scheduler
 	scheduling bool
 }
@@ -38,10 +40,21 @@ func (cm *CronJobManager) NeedLeaderElection() bool {
 
 // Start runs the scheduler until the manager stops; losing leadership makes the manager exit the process.
 func (cm *CronJobManager) Start(ctx context.Context) error {
+	cm.cronMutex.Lock()
+	cm.runContext = ctx
+	cm.cronMutex.Unlock()
 	cm.SyncCronJob()
-	<-ctx.Done()
-	cm.StopCron()
-	return nil
+	ticker := time.NewTicker(reconcileCronInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			cm.StopCron()
+			return nil
+		case <-ticker.C:
+			cm.reconcileCronJobs(ctx)
+		}
+	}
 }
 
 // ScheduleState describes what this process's scheduler actually holds for a job.
@@ -78,6 +91,7 @@ func NewCronJobManager(
 		},
 		cron:    cron.New(cron.WithLocation(time.Local)),
 		entries: make(map[string]cron.EntryID),
+		configs: make(map[string]scheduleConfig),
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/robfig/cron/v3"
 	"golang.org/x/sync/errgroup"
@@ -19,36 +20,24 @@ import (
 )
 
 const (
-	MAX_RETRY_COUNT = 3
+	MAX_RETRY_COUNT     = 3
+	patrolRecordTimeout = 10 * time.Second
 )
 
 var errJobSuspended = errors.New("cron job is suspended")
 
 func WrapFunc(jobName string, anyFunc util.AnyFunc) cron.FuncJob {
+	return wrapFuncWithContext(context.Background(), jobName, anyFunc)
+}
+
+func wrapFuncWithContext(ctx context.Context, jobName string, anyFunc util.AnyFunc) cron.FuncJob {
 	return func() {
 		db := query.GetDB()
-		ctx := context.Background()
+		if ctx.Err() != nil {
+			return
+		}
 
-		// idle -> running
-		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			cur := &model.CronJobConfig{}
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-				Where(query.CronJobConfig.Name.Eq(jobName)).
-				First(cur).Error; err != nil {
-				return err
-			}
-			if cur.IsSuspended() {
-				return errJobSuspended
-			}
-			if cur.Status != model.CronJobConfigStatusIdle {
-				klog.Warningf("WrapFunc job %s is not in idle status (current: %s)", jobName, cur.Status)
-			}
-			return tx.Model(cur).Update(
-				query.CronJobConfig.Status.ColumnName().String(),
-				model.CronJobConfigStatusRunning,
-			).Error
-		})
-		if err != nil {
+		if err := markCronJobRunning(ctx, db, jobName); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return
 			}
@@ -83,40 +72,69 @@ func WrapFunc(jobName string, anyFunc util.AnyFunc) cron.FuncJob {
 			}
 		}
 
-		var g errgroup.Group
-		g.Go(func() error {
-			if err := db.WithContext(ctx).Model(rec).Create(rec).Error; err != nil {
-				klog.Errorf("WrapFunc failed to create record: %v", err)
-				return err
-			}
-			return nil
-		})
+		finishCronJobExecution(ctx, db, jobName, rec)
+	}
+}
 
-		// running -> idle
-		g.Go(func() error {
-			var lastErr error
-			for range MAX_RETRY_COUNT {
-				result := db.WithContext(ctx).
-					Model(&model.CronJobConfig{}).
-					Where(query.CronJobConfig.Name.Eq(jobName)).
-					Where(query.CronJobConfig.Status.Eq(string(model.CronJobConfigStatusRunning))).
-					Update(query.CronJobConfig.Status.ColumnName().String(), model.CronJobConfigStatusIdle)
-				if result.Error != nil {
-					klog.Errorf("WrapFunc failed to update job status to idle: %v", result.Error)
-					lastErr = result.Error
-					continue
-				}
-				if result.RowsAffected == 0 {
-					klog.Warningf("WrapFunc job %s status changed externally", jobName)
-					lastErr = errors.New("job status changed externally")
-				}
-				break
-			}
-			return lastErr
-		})
-
-		if err := g.Wait(); err != nil {
-			klog.Errorf("WrapFunc concurrent operations failed: %v", err)
+func markCronJobRunning(ctx context.Context, db *gorm.DB, jobName string) error {
+	// idle -> running
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		cur := &model.CronJobConfig{}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where(query.CronJobConfig.Name.Eq(jobName)).
+			First(cur).Error; err != nil {
+			return err
 		}
+		if cur.IsSuspended() {
+			return errJobSuspended
+		}
+		if cur.Status != model.CronJobConfigStatusIdle {
+			klog.Warningf("WrapFunc job %s is not in idle status (current: %s)", jobName, cur.Status)
+		}
+		return tx.Model(cur).Update(
+			query.CronJobConfig.Status.ColumnName().String(),
+			model.CronJobConfigStatusRunning,
+		).Error
+	})
+}
+
+func finishCronJobExecution(ctx context.Context, db *gorm.DB, jobName string, rec *model.CronJobRecord) {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), patrolRecordTimeout)
+	defer cancel()
+
+	var g errgroup.Group
+	g.Go(func() error {
+		if err := db.WithContext(finishCtx).Model(rec).Create(rec).Error; err != nil {
+			klog.Errorf("WrapFunc failed to create record: %v", err)
+			return err
+		}
+		return nil
+	})
+
+	// running -> idle
+	g.Go(func() error {
+		var lastErr error
+		for range MAX_RETRY_COUNT {
+			result := db.WithContext(finishCtx).
+				Model(&model.CronJobConfig{}).
+				Where(query.CronJobConfig.Name.Eq(jobName)).
+				Where(query.CronJobConfig.Status.Eq(string(model.CronJobConfigStatusRunning))).
+				Update(query.CronJobConfig.Status.ColumnName().String(), model.CronJobConfigStatusIdle)
+			if result.Error != nil {
+				klog.Errorf("WrapFunc failed to update job status to idle: %v", result.Error)
+				lastErr = result.Error
+				continue
+			}
+			if result.RowsAffected == 0 {
+				klog.Warningf("WrapFunc job %s status changed externally", jobName)
+				lastErr = errors.New("job status changed externally")
+			}
+			break
+		}
+		return lastErr
+	})
+
+	if err := g.Wait(); err != nil {
+		klog.Errorf("WrapFunc concurrent operations failed: %v", err)
 	}
 }

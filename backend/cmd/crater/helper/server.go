@@ -21,6 +21,7 @@ import (
 // ServerRunner 封装服务器运行逻辑
 type ServerRunner struct {
 	backendConfig *config.Config
+	mgrDone       chan struct{}
 }
 
 // NewServerRunner 创建新的ServerRunner实例
@@ -38,7 +39,9 @@ func (sr *ServerRunner) SetupLogger() {
 // StartManager 启动管理器
 func (sr *ServerRunner) StartManager(ctx context.Context, mgr manager.Manager) {
 	klog.Info("starting manager")
+	sr.mgrDone = make(chan struct{})
 	go func() {
+		defer close(sr.mgrDone)
 		startErr := mgr.Start(ctx)
 		if startErr != nil {
 			klog.Error(startErr, "problem running manager")
@@ -46,13 +49,16 @@ func (sr *ServerRunner) StartManager(ctx context.Context, mgr manager.Manager) {
 		}
 	}()
 
-	mgr.GetCache().WaitForCacheSync(ctx)
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		klog.Fatal("manager cache failed to synchronize")
+	}
 	klog.Info("cache sync success")
 }
 
 var (
-	readHeaderTimeout = 10 * time.Second // 设置读取头部的超时时间
-	cancelTimeout     = 10 * time.Second // 设置取消操作的超时时间
+	readHeaderTimeout  = 10 * time.Second // 设置读取头部的超时时间
+	cancelTimeout      = 10 * time.Second // 设置取消操作的超时时间
+	managerStopTimeout = 15 * time.Second // Timeout for waiting on manager stop and leader lease release.
 )
 
 // StartServer 启动HTTP服务器
@@ -90,6 +96,14 @@ func (sr *ServerRunner) StartServer(registerConfig *handler.RegisterConfig) {
 		klog.Info("Gin Server Shutdown:", err)
 	}
 	klog.Info("Gin Server exiting")
+	if sr.mgrDone != nil {
+		select {
+		case <-sr.mgrDone:
+			klog.Info("Manager exiting")
+		case <-time.After(managerStopTimeout):
+			klog.Warning("Timed out waiting for manager to stop")
+		}
+	}
 }
 
 // SetupHealthChecks 设置健康检查

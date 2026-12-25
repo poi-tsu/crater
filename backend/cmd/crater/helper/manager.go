@@ -57,9 +57,10 @@ func (ms *ManagerSetup) CreateCRDManager() (manager.Manager, error) {
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
-		HealthProbeBindAddress: "0",
-		LeaderElection:         ms.backendConfig.EnableLeaderElection && !ms.backendConfig.DisableBackgroundWorkers,
-		LeaderElectionID:       "0566f233.crater.raids-lab.github.io",
+		HealthProbeBindAddress:        "0",
+		LeaderElection:                ms.backendConfig.EnableLeaderElection && !ms.backendConfig.DisableBackgroundWorkers,
+		LeaderElectionID:              "0566f233.crater.raids-lab.github.io",
+		LeaderElectionReleaseOnCancel: true,
 	}
 
 	mgr, err := ctrl.NewManager(ms.kubeConfig, options)

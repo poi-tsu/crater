@@ -167,8 +167,8 @@ pre-commit-check: lint docs test-tensorboard-launcher test-job-sessions test-job
 .PHONY: test-cron-cleanup
 test-cron-cleanup: ## Test cleanup policies, including concurrency and execution history when CRATER_TEST_POSTGRES_DSN is set.
 	GIN_MODE=debug CRATER_DEBUG_CONFIG_PATH="$(CURDIR)/etc/example-config.yaml" \
-		go test -count=1 ./pkg/alert ./pkg/cleaner ./pkg/monitor ./pkg/cronjob ./internal/handler/operations \
-		-run '^Test(Cleanup|GPUUsageWindow|KubernetesPrecondition|LowGPUAny|SavedCleanupPolicy)'
+		go test -gcflags="all=-N -l" -count=1 ./pkg/alert ./pkg/cleaner ./pkg/monitor ./pkg/cronjob ./internal/handler/operations \
+		-run '^Test(Cleanup|GPUUsageWindow|KubernetesPrecondition|LowGPUAny|PatrolLock|ReconcileCronJobs|SavedCleanupPolicy)'
 
 .PHONY: test-llm-config-audit
 test-llm-config-audit: ## Test secret-free LLM audit metadata without database initialization.
